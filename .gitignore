@@ -1,0 +1,14 @@
+# macOS
+.DS_Store
+__MACOSX/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# Runtime files (generated locally, not needed in repo)
+/tmp/tether_proxy.pid
+~/.tether_proxy_config
+~/.tether_venv/
