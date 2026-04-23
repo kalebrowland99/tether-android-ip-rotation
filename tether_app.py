@@ -30,6 +30,14 @@ DARK_RED    = "#E0341B"
 DARK_ORANGE = "#E07B1B"
 GRAY        = "#888888"
 
+# Path probe: constant health check through the SOCKS5 tunnel
+PROBE_INTERVAL_SEC   = 20
+PROBE_CURL_MAX_SEC  = 8.0
+PROBE_CONNECT_SEC   = 4.0
+PROBE_SLOW_MS       = 5000.0
+PROBE_FAILS_ROTATE  = 2
+AUTO_ROTATE_COOLDOWN_SEC = 120
+
 # ── Config ───────────────────────────────────────────────────────────────────
 
 def load_config():
@@ -106,6 +114,40 @@ def get_carrier(ip):
     except Exception:
         return ""
 
+def run_proxy_path_probe():
+    """Time an HTTPS request through 127.0.0.1:SOCKS5. Returns
+    (ok, latency_ms_or_None, err_detail). If proxy is off, returns (True, None, "idle")."""
+    if not is_proxy_running():
+        return True, None, "idle"
+    try:
+        t0 = time.perf_counter()
+        r = subprocess.run(
+            [
+                "curl", "-s", "-o", "/dev/null", "-w", "%{time_total}",
+                "--max-time", str(int(PROBE_CURL_MAX_SEC)),
+                "--connect-timeout", str(int(PROBE_CONNECT_SEC)),
+                "--socks5", f"127.0.0.1:{PROXY_PORT}", "https://api.ipify.org",
+            ],
+            capture_output=True, text=True, timeout=PROBE_CURL_MAX_SEC + 2
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if r.returncode != 0:
+            err = (r.stderr or "curl failed")[:40]
+            return False, None, err
+        try:
+            curl_report_ms = float((r.stdout or "0").strip() or 0) * 1000.0
+        except ValueError:
+            curl_report_ms = elapsed_ms
+        # Use the larger of wall vs curl time (stricter)
+        reported = max(curl_report_ms, elapsed_ms * 0.95)
+        if reported > PROBE_SLOW_MS:
+            return False, reported, f"slow ({reported/1000:.1f}s)"
+        return True, reported, "ok"
+    except subprocess.TimeoutExpired:
+        return False, None, "timeout"
+    except Exception as e:
+        return False, None, str(e)[:40]
+
 def is_proxy_running():
     if not PID_FILE.exists():
         return False
@@ -144,10 +186,13 @@ class TetherApp(ctk.CTk):
         self._scrcpy_proc = None
         self._rotating    = False
         self._refreshing  = False
+        self._probe_fail_streak  = 0
+        self._last_auto_rotate_ts = 0.0
 
         self._build_ui()
         self.after(300, self._full_refresh)
         self._schedule_refresh()
+        self.after(2000, self._on_probe_timer)
 
     # ── UI construction ───────────────────────────────────────────────────────
 
@@ -170,7 +215,8 @@ class TetherApp(ctk.CTk):
 
         self._proxy_lbl  = self._status_row(sc, "Proxy")
         self._ttl_lbl    = self._status_row(sc, "TTL")
-        self._adb_lbl    = self._status_row(sc, "ADB", last=True)
+        self._adb_lbl    = self._status_row(sc, "ADB")
+        self._probe_lbl  = self._status_row(sc, "Path", last=True)
 
         # ── IP + Endpoint in one row to save vertical space
         ie = ctk.CTkFrame(self, fg_color="transparent")
@@ -207,6 +253,22 @@ class TetherApp(ctk.CTk):
         self._copy_btn = ctk.CTkButton(ec, text="Copy", width=64, height=26,
                                         command=self._copy_endpoint)
         self._copy_btn.pack(anchor="w", padx=12, pady=(4, 8))
+
+        ap = ctk.CTkFrame(self, fg_color="transparent")
+        ap.pack(fill="x", pady=(0, 6), **pad)
+        self._sw_auto_probe = ctk.CTkSwitch(
+            ap, text="Auto-rotate on slow or failed path probe  (2 strikes, "
+            f"≥{int(PROBE_SLOW_MS/1000)}s, every {PROBE_INTERVAL_SEC}s)",
+            font=ctk.CTkFont(size=12),
+            command=self._on_auto_probe_toggle,
+        )
+        self._sw_auto_probe.select()
+        self._sw_auto_probe.pack(anchor="w")
+        ctk.CTkLabel(
+            ap,
+            text=f"Probe: HTTPS via SOCKS5. Cooldown {AUTO_ROTATE_COOLDOWN_SEC // 60} min after auto-rotate.",
+            font=ctk.CTkFont(size=10), text_color=GRAY,
+        ).pack(anchor="w", pady=(2, 0))
 
         # ── Action buttons row 1
         r1 = ctk.CTkFrame(self, fg_color="transparent")
@@ -249,6 +311,18 @@ class TetherApp(ctk.CTk):
             fg_color="#5a3a00", hover_color="#3d2700",
             command=self._on_wake)
         self._wake_btn.pack(side="left", expand=True, fill="x")
+
+        # ── Row 3: Hotspot TTL fix
+        r3 = ctk.CTkFrame(self, fg_color="transparent")
+        r3.pack(fill="x", pady=(0, 8), **pad)
+
+        self._ttl_fix_btn = ctk.CTkButton(
+            r3, text="📶  Fix Hotspot TTL  (iPhone / other devices on hotspot)",
+            height=36,
+            font=ctk.CTkFont(size=12),
+            fg_color="#2a2a5a", hover_color="#1e1e45",
+            command=self._on_fix_hotspot_ttl)
+        self._ttl_fix_btn.pack(fill="x")
 
         # ── Key setup button (hidden until needed)
         self._key_btn_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -312,6 +386,118 @@ class TetherApp(ctk.CTk):
             # Re-apply stay-awake every refresh cycle while proxy is running
             if is_proxy_running():
                 threading.Thread(target=self._t_keep_awake, daemon=True).start()
+
+    def _on_auto_probe_toggle(self):
+        on = self._sw_auto_probe.get() == 1
+        if not on:
+            self._probe_fail_streak = 0
+            if not self._rotating:
+                self.after(0, lambda: self._probe_lbl.configure(
+                    text="Auto-rotate off", text_color=GRAY))
+
+    def _on_probe_timer(self):
+        threading.Thread(target=self._t_probe_once, daemon=True).start()
+        self.after(PROBE_INTERVAL_SEC * 1000, self._on_probe_timer)
+
+    def _t_probe_once(self):
+        if self._rotating:
+            self.after(0, lambda: self._probe_lbl.configure(
+                text="—  (rotating…)", text_color=GRAY))
+            return
+        ok, ms, detail = run_proxy_path_probe()
+        if detail == "idle":
+            self._probe_fail_streak = 0
+            self.after(0, lambda: self._probe_lbl.configure(
+                text="—  (proxy off)", text_color=GRAY))
+            return
+        if self._sw_auto_probe.get() != 1:
+            if ok and ms is not None:
+                self.after(0, lambda m=ms: self._probe_lbl.configure(
+                    text=f"OK · {m:.0f}ms  (auto off)", text_color=DARK_GREEN))
+            else:
+                fl = f"FAIL" if ms is None else f"SLOW · {ms:.0f}ms"
+                self.after(0, lambda f=fl: self._probe_lbl.configure(
+                    text=f"{f}  (auto off)", text_color=DARK_ORANGE))
+            return
+        if ok and ms is not None:
+            self._probe_fail_streak = 0
+            self.after(0, lambda m=ms: self._probe_lbl.configure(
+                text=f"OK · {m:.0f}ms", text_color=DARK_GREEN))
+            return
+        if self._probe_fail_streak < PROBE_FAILS_ROTATE:
+            self._probe_fail_streak += 1
+        lab = f"FAIL" if ms is None else f"SLOW · {ms:.0f}ms"
+        self.after(0, lambda l=lab, s=self._probe_fail_streak: self._probe_lbl.configure(
+            text=f"{l}  ({s}/{PROBE_FAILS_ROTATE})",
+            text_color=DARK_ORANGE if s < PROBE_FAILS_ROTATE else DARK_RED
+        ))
+        if self._probe_fail_streak >= PROBE_FAILS_ROTATE:
+            self.after(0, self._try_auto_rotate)
+
+    def _try_auto_rotate(self):
+        if self._rotating or self._sw_auto_probe.get() != 1 or not is_proxy_running():
+            return
+        if time.time() - self._last_auto_rotate_ts < AUTO_ROTATE_COOLDOWN_SEC:
+            return
+        self._last_auto_rotate_ts = time.time()
+        self._probe_fail_streak = 0
+        self._start_rotate("auto")
+
+    def _start_rotate(self, source="manual"):
+        if self._rotating:
+            return
+        self._rotating = True
+        self.after(0, lambda: self._rotate_btn.configure(
+            state="disabled", text="Rotating…"))
+        if source == "auto":
+            self.after(0, self._show_auto_rotate_dialog)
+        threading.Thread(
+            target=self._t_rotate, kwargs={"source": source},
+            daemon=True
+        ).start()
+
+    def _show_auto_rotate_dialog(self):
+        if getattr(self, "_auto_rotate_win", None) is not None:
+            try:
+                if self._auto_rotate_win.winfo_exists():
+                    self._auto_rotate_win.destroy()
+            except Exception:
+                pass
+        w = ctk.CTkToplevel(self)
+        self._auto_rotate_win = w
+        w.title("Path slow — rotating IP")
+        w.resizable(False, False)
+        w.transient(self)
+        ctk.CTkLabel(
+            w,
+            text=(f"The link failed our check or was very slow (≥{int(PROBE_SLOW_MS/1000)}s).\n\n"
+                  "An automatic IP rotation is running. "
+                  "Expect 30–60 seconds. Watch the activity log for progress."),
+            font=ctk.CTkFont(size=14),
+            justify="center", wraplength=400,
+        ).pack(padx=24, pady=(22, 14))
+        ctk.CTkButton(
+            w, text="OK", width=100, height=32,
+            command=lambda: self._safe_close_auto_dialog(w)
+        ).pack(pady=(0, 20))
+        w.update_idletasks()
+        w.update()
+        w_w, w_h = 440, 200
+        px = self.winfo_rootx() + (self.winfo_width() // 2) - (w_w // 2)
+        py = self.winfo_rooty() + (self.winfo_height() // 2) - (w_h // 2)
+        w.geometry(f"{w_w}x{w_h}+{int(px)}+{int(py)}")
+        w.lift()
+        w.focus()
+        w.after(12_000, lambda: self._safe_close_auto_dialog(w))
+
+    def _safe_close_auto_dialog(self, w):
+        try:
+            if w and w.winfo_exists():
+                w.destroy()
+        except Exception:
+            pass
+        if getattr(self, "_auto_rotate_win", None) is w:
+            self._auto_rotate_win = None
 
     def _t_keep_awake(self):
         """Prevent Android Doze from killing Termux sshd.
@@ -822,18 +1008,17 @@ class TetherApp(ctk.CTk):
             )
             self._log_msg("✓ Mirror window launched.")
         except FileNotFoundError:
-            self._log_msg(
-                "✗ scrcpy not found — open screen_mirror.command once to install it")
+            self._log_msg("✗ scrcpy not found — run tether_app.command (installs it)")
 
     def _on_rotate(self):
-        if self._rotating:
-            return
-        self._rotating = True
-        self._rotate_btn.configure(state="disabled", text="Rotating...")
-        threading.Thread(target=self._t_rotate, daemon=True).start()
+        self._start_rotate("manual")
 
-    def _t_rotate(self):
-        self.after(0, lambda: self._log_msg("Starting IP rotation..."))
+    def _t_rotate(self, source="manual"):
+        if source == "auto":
+            self.after(0, lambda: self._log_msg(
+                "Auto-rotate: path probe bad — rotating IP…"))
+        else:
+            self.after(0, lambda: self._log_msg("Starting IP rotation…"))
         kill_proxy()
 
         has_adb = False
@@ -884,6 +1069,7 @@ class TetherApp(ctk.CTk):
         self.after(0, lambda: self._carrier_lbl.configure(text=carrier))
         self.after(0, lambda: self._log_msg(f"✓ New IP: {new_ip}  {carrier}"))
 
+        self._probe_fail_streak = 0
         self._rotating = False
         self.after(0, lambda: self._rotate_btn.configure(
             state="normal", text="↺  Rotate IP"))
@@ -913,6 +1099,74 @@ class TetherApp(ctk.CTk):
         finally:
             self.after(0, lambda: self._wake_btn.configure(
                 state="normal", text="⚡  Wake Phone"))
+
+    def _on_fix_hotspot_ttl(self):
+        self._ttl_fix_btn.configure(state="disabled", text="Applying...")
+        threading.Thread(target=self._t_fix_hotspot_ttl, daemon=True).start()
+
+    def _t_fix_hotspot_ttl(self):
+        """Set TTL=65 on Android via ADB iptables so hotspot clients (iPhone etc.)
+        appear to AT&T as the phone itself, not tethered devices."""
+        self.after(0, lambda: self._log_msg("Fixing Android hotspot TTL..."))
+
+        # Check ADB is connected first
+        try:
+            out = run(["adb", "devices"]).stdout
+            if out.count("device") <= 1:
+                self.after(0, lambda: self._log_msg(
+                    "✗ No phone connected via ADB — plug in USB first"))
+                self.after(0, lambda: self._ttl_fix_btn.configure(
+                    state="normal",
+                    text="📶  Fix Hotspot TTL  (iPhone / other devices on hotspot)"))
+                return
+        except Exception:
+            self.after(0, lambda: self._log_msg("✗ ADB not found"))
+            self.after(0, lambda: self._ttl_fix_btn.configure(
+                state="normal",
+                text="📶  Fix Hotspot TTL  (iPhone / other devices on hotspot)"))
+            return
+
+        # Try iptables approach (works on Android with permissive SELinux / some ROMs)
+        ipv4_cmd = ["adb", "shell",
+                    "iptables -t mangle -I POSTROUTING -j TTL --ttl-set 65"]
+        ipv6_cmd = ["adb", "shell",
+                    "ip6tables -t mangle -I POSTROUTING -j HL --hl-set 65"]
+
+        r4 = subprocess.run(ipv4_cmd, capture_output=True, text=True, timeout=8)
+        r6 = subprocess.run(ipv6_cmd, capture_output=True, text=True, timeout=8)
+
+        ipv4_ok = r4.returncode == 0 and "Permission denied" not in r4.stderr
+        ipv6_ok = r6.returncode == 0 and "Permission denied" not in r6.stderr
+
+        if ipv4_ok and ipv6_ok:
+            self.after(0, lambda: self._log_msg("✓ TTL=65 set on Android via iptables"))
+            self.after(0, lambda: self._log_msg(
+                "  iPhone/other devices on hotspot now look like phone traffic to AT&T"))
+            self.after(0, lambda: self._log_msg(
+                "  Note: resets on phone reboot — press this button again if throttled"))
+            self.after(0, lambda: self._ttl_fix_btn.configure(
+                fg_color="#1a6e35", hover_color="#145528",
+                text="✓ Hotspot TTL Fixed"))
+        else:
+            # iptables blocked (no root) — guide user to TTL Master app
+            err = (r4.stderr or r6.stderr or "").strip()
+            self.after(0, lambda: self._log_msg(
+                "  iptables blocked (phone needs root for that approach)"))
+            self.after(0, lambda: self._log_msg(
+                "  ── Manual fix — install TTL Master on the Android phone: ──"))
+            self.after(0, lambda: self._log_msg(
+                "  1. Play Store → search 'TTL Master' by OshimaHaruto"))
+            self.after(0, lambda: self._log_msg(
+                "  2. Open app → set TTL value to 65 → tap Apply"))
+            self.after(0, lambda: self._log_msg(
+                "  3. Enable Android hotspot → connect iPhone"))
+            self.after(0, lambda: self._log_msg(
+                "  TTL Master uses Android's VPN layer — no root needed"))
+            self.after(0, lambda: self._ttl_fix_btn.configure(
+                fg_color="#5a4a00", hover_color="#3d3200",
+                text="⚠  TTL Master required — see log for steps"))
+
+        self.after(0, lambda: self._ttl_fix_btn.configure(state="normal"))
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
